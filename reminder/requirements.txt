@@ -1,0 +1,1 @@
+# boto3 is already included in the Lambda Python runtime.

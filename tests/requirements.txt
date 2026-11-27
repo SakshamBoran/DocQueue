@@ -1,0 +1,4 @@
+boto3
+moto[s3,dynamodb,sns,sqs]>=5
+pytest
+pillow

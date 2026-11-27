@@ -1,0 +1,639 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  DocQueue - Asynchronous messaging in the cloud. An event-driven document
+  processing pipeline using Amazon S3, SQS (with a dead letter queue), AWS Lambda
+  (container image running Tesseract OCR), DynamoDB, SNS and an HTTP API, with
+  Cognito sign-in (email and password), per-user data, daily reminders from an
+  EventBridge schedule, and an HTTPS website through CloudFront.
+
+Parameters:
+  MaxReceiveCount:
+    Type: Number
+    Default: 3
+    Description: Failed attempts before a message moves to the dead letter queue.
+  WorkerConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 2
+    MaxValue: 20
+    Description: Maximum number of OCR workers SQS may run at the same time.
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: >
+      No longer used. Each user now turns email alerts on in their own profile.
+      Kept so older deploy scripts that still pass it keep working.
+
+Globals:
+  Function:
+    Timeout: 10
+    MemorySize: 256
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref DocumentsTable
+        DEADLINES_TABLE: !Ref DeadlinesTable
+        PROFILES_TABLE: !Ref ProfilesTable
+
+Resources:
+  # ------------------------------------------------------------------
+  # Messaging: job queue + dead letter queue
+  # ------------------------------------------------------------------
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-dlq"
+      MessageRetentionPeriod: 1209600 # 14 days, the maximum
+
+  DocQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-queue"
+      VisibilityTimeout: 360 # 6 x worker timeout, as AWS recommends
+      MessageRetentionPeriod: 345600 # 4 days
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+  # Lets S3 publish "object created" events into the job queue.
+  DocQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref DocQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowS3ToSendMessages
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DocQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:s3:::${AWS::StackName}-docs-${AWS::AccountId}"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # ------------------------------------------------------------------
+  # Storage: uploaded documents
+  # ------------------------------------------------------------------
+  DocsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: DocQueuePolicy
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-docs-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [PUT]
+            AllowedOrigins: ["*"]
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldUploads
+            Status: Enabled
+            ExpirationInDays: 30
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt DocQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  # ------------------------------------------------------------------
+  # Database: extracted text and processing status
+  # ------------------------------------------------------------------
+  DocumentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-documents"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: docId
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: docId
+          KeyType: HASH
+      # "My documents, newest first" is one Query on this index.
+      GlobalSecondaryIndexes:
+        - IndexName: UserDocs
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # One partition per user (pk = USER#<userId>), sorted by date:
+  # "what's coming up for me?" is a single Query.
+  DeadlinesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-deadlines"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  # One item per user: name, branch, year, alert settings.
+  ProfilesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-profiles"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+
+  # ------------------------------------------------------------------
+  # Sign-in: Cognito user pool (name, email and password)
+  # ------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      AutoVerifiedAttributes: [email]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireUppercase: false
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Your DocQueue verification code
+        EmailMessage: "Your DocQueue verification code is {####}"
+
+  # The website signs users up and in itself (Cognito API calls from the page),
+  # so the client has no secret and allows the USER_PASSWORD_AUTH flow.
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-web"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      ReadAttributes: [email, email_verified, name]
+      WriteAttributes: [email, name]
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        IdToken: minutes
+        AccessToken: minutes
+        RefreshToken: days
+
+  # ------------------------------------------------------------------
+  # Pub/sub: one "document processed" event, many independent subscribers
+  # ------------------------------------------------------------------
+  DocumentEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-document-events"
+      DisplayName: DocQueue
+
+  # Email subscribers are created per user by the profile API (PUT /profile),
+  # each with the filter policy {"userId": [<their id>], "notify": ["true"]}.
+
+  # Subscriber: Lambda that indexes deadlines into DeadlinesTable.
+  DeadlineIndexerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-deadline-indexer"
+      Runtime: python3.12
+      CodeUri: indexer/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DeadlinesTable
+      Events:
+        FromTopic:
+          Type: SNS
+          Properties:
+            Topic: !Ref DocumentEventsTopic
+            FilterPolicy:
+              eventType: [DocumentProcessed]
+
+  # Daily at 08:00 IST (02:30 UTC): reminders for deadlines N days away.
+  ReminderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-reminders"
+      Runtime: python3.12
+      CodeUri: reminder/
+      Handler: app.lambda_handler
+      Timeout: 60
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref DocumentEventsTopic
+          SITE_URL: !Sub "https://${SiteDistribution.DomainName}"
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ProfilesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref DeadlinesTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt DocumentEventsTopic.TopicName
+      Events:
+        Daily:
+          Type: Schedule
+          Properties:
+            Schedule: cron(30 2 * * ? *)
+            Description: DocQueue daily deadline reminders (08:00 IST)
+
+  # ------------------------------------------------------------------
+  # Compute: OCR worker (container image with Tesseract)
+  # ------------------------------------------------------------------
+  OcrWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ocr-worker"
+      PackageType: Image
+      Architectures: [x86_64]
+      Timeout: 60
+      MemorySize: 1024
+      Environment:
+        Variables:
+          FAIL_MODE: "false"
+          MAX_RECEIVES: !Ref MaxReceiveCount
+          TOPIC_ARN: !Ref DocumentEventsTopic
+          SITE_URL: !Sub "https://${SiteDistribution.DomainName}"
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Sub "${AWS::StackName}-docs-${AWS::AccountId}"
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DocumentsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref ProfilesTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt DocumentEventsTopic.TopicName
+      Events:
+        FromQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DocQueue.Arn
+            BatchSize: 1
+            ScalingConfig:
+              MaximumConcurrency: !Ref WorkerConcurrency
+    Metadata:
+      DockerContext: ./worker
+      Dockerfile: Dockerfile
+      DockerTag: v1
+
+  OcrWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-ocr-worker"
+      RetentionInDays: 7
+
+  # ------------------------------------------------------------------
+  # REST API: upload links, listing and search
+  # ------------------------------------------------------------------
+  # Every route needs a valid Cognito ID token (checked by API Gateway itself).
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience:
+                - !Ref UserPoolClient
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
+        AllowHeaders: [content-type, authorization]
+        MaxAge: 600
+
+  UploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-upload-url"
+      Runtime: python3.12
+      CodeUri: api/
+      Handler: app.create_upload_url
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref DocsBucket
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref DocsBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DocumentsTable
+      Events:
+        Post:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /upload-url
+            Method: POST
+
+  ListDocumentsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-list-documents"
+      Runtime: python3.12
+      CodeUri: api/
+      Handler: app.list_documents
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref DocumentsTable
+      Events:
+        List:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /documents
+            Method: GET
+
+  GetDocumentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-get-document"
+      Runtime: python3.12
+      CodeUri: api/
+      Handler: app.get_document
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref DocumentsTable
+      Events:
+        Get:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /documents/{docId}
+            Method: GET
+
+  ListDeadlinesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-list-deadlines"
+      Runtime: python3.12
+      CodeUri: api/
+      Handler: app.list_deadlines
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref DeadlinesTable
+      Events:
+        List:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /deadlines
+            Method: GET
+
+  DeleteDeadlineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-delete-deadline"
+      Runtime: python3.12
+      CodeUri: api/
+      Handler: app.delete_deadline
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:DeleteItem
+              Resource: !GetAtt DeadlinesTable.Arn
+      Events:
+        Delete:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /deadlines/{deadlineId}
+            Method: DELETE
+
+  GetProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-get-profile"
+      Runtime: python3.12
+      CodeUri: api/
+      Handler: app.get_profile
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref DocumentEventsTopic
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProfilesTable
+        - Statement:
+            - Effect: Allow
+              Action: sns:ListSubscriptionsByTopic
+              Resource: !Ref DocumentEventsTopic
+      Events:
+        Get:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /profile
+            Method: GET
+
+  UpdateProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-update-profile"
+      Runtime: python3.12
+      CodeUri: api/
+      Handler: app.update_profile
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref DocumentEventsTopic
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProfilesTable
+        - Statement:
+            - Effect: Allow
+              Action: [sns:Subscribe, sns:ListSubscriptionsByTopic]
+              Resource: !Ref DocumentEventsTopic
+      Events:
+        Put:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /profile
+            Method: PUT
+
+  # ------------------------------------------------------------------
+  # Frontend hosting: S3 website bucket behind CloudFront (HTTPS)
+  # ------------------------------------------------------------------
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-site-${AWS::AccountId}"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      WebsiteConfiguration:
+        IndexDocument: index.html
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicReadForWebsite
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+
+  # CDN in front of the website bucket: gives the site an https:// address
+  # (passwords are typed on the page, so it must be HTTPS) and caches it at edge locations.
+  SiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: DocQueue website (HTTPS)
+        DefaultRootObject: index.html
+        HttpVersion: http2
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: website-bucket
+            DomainName: !Select [2, !Split ["/", !GetAtt FrontendBucket.WebsiteURL]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: http-only
+        DefaultCacheBehavior:
+          TargetOriginId: website-bucket
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # AWS managed "CachingOptimized"
+
+  # ------------------------------------------------------------------
+  # Monitoring: one dashboard for the evaluation
+  # ------------------------------------------------------------------
+  PipelineDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-pipeline"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+             "properties": {"title": "Queue depth", "region": "${AWS::Region}", "stat": "Maximum", "period": 60,
+               "metrics": [
+                 ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${DocQueue.QueueName}"],
+                 [".", "ApproximateNumberOfMessagesNotVisible", ".", "."],
+                 [".", "ApproximateNumberOfMessagesVisible", ".", "${DeadLetterQueue.QueueName}", {"label": "Dead letter queue"}]
+               ]}},
+            {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+             "properties": {"title": "OCR worker", "region": "${AWS::Region}", "period": 60,
+               "metrics": [
+                 ["AWS/Lambda", "Invocations", "FunctionName", "${OcrWorkerFunction}", {"stat": "Sum"}],
+                 [".", "Errors", ".", ".", {"stat": "Sum"}],
+                 [".", "ConcurrentExecutions", ".", ".", {"stat": "Maximum"}]
+               ]}},
+            {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+             "properties": {"title": "OCR duration (ms)", "region": "${AWS::Region}", "period": 60,
+               "metrics": [
+                 ["AWS/Lambda", "Duration", "FunctionName", "${OcrWorkerFunction}", {"stat": "Average"}],
+                 ["...", {"stat": "Maximum"}]
+               ]}},
+            {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+             "properties": {"title": "SNS fan-out", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+               "metrics": [
+                 ["AWS/SNS", "NumberOfMessagesPublished", "TopicName", "${DocumentEventsTopic.TopicName}"],
+                 [".", "NumberOfNotificationsDelivered", ".", "."],
+                 [".", "NumberOfNotificationsFilteredOut-MessageAttributes", ".", "."],
+                 [".", "NumberOfNotificationsFailed", ".", "."]
+               ]}}
+          ]
+        }
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the HTTP API
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  WebsiteUrl:
+    Description: Public HTTPS URL of the frontend (CloudFront)
+    Value: !Sub "https://${SiteDistribution.DomainName}"
+  S3WebsiteUrl:
+    Description: The bucket's own http:// address (CloudFront reads from it)
+    Value: !GetAtt FrontendBucket.WebsiteURL
+  DistributionId:
+    Value: !Ref SiteDistribution
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  ProfilesTableName:
+    Value: !Ref ProfilesTable
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  DocsBucketName:
+    Value: !Ref DocsBucket
+  TableName:
+    Value: !Ref DocumentsTable
+  QueueUrl:
+    Value: !Ref DocQueue
+  QueueArn:
+    Value: !GetAtt DocQueue.Arn
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
+  DeadLetterQueueArn:
+    Value: !GetAtt DeadLetterQueue.Arn
+  WorkerFunctionName:
+    Value: !Ref OcrWorkerFunction
+  DocumentEventsTopicArn:
+    Value: !Ref DocumentEventsTopic
+  DeadlinesTableName:
+    Value: !Ref DeadlinesTable
+  DashboardName:
+    Value: !Ref PipelineDashboard

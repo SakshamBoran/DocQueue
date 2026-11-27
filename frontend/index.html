@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DocQueue</title>
+  <meta name="description" content="Photograph a notice; the cloud reads it, finds the deadlines and reminds you.">
+  <script>
+    // Apply the saved or system theme before first paint, so there is no flash.
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("docqueue.theme"); } catch (e) {}
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Devanagari:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+  <script src="config.js"></script>
+  <script>
+    // The old http:// bucket address can't sign in: send visitors to the HTTPS site.
+    (function () {
+      var c = window.DOCQUEUE_CONFIG || {};
+      if (c.siteUrl && location.protocol === "http:" && location.hostname.indexOf("s3-website") !== -1) {
+        location.replace(c.siteUrl + "/" + location.hash);
+      }
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <!-- ============================== navigation -->
+  <header class="nav" id="nav">
+    <div class="nav-inner">
+      <a class="brand" href="#home" aria-label="DocQueue home">
+        <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
+          <rect x="7" y="4" width="24" height="31" rx="4" class="mark-page"/>
+          <path d="M12 12h14M12 18h14M12 24h8" class="mark-lines"/>
+          <path d="M24 34c0-7 5-12 12-12-0.5 7-5 12-12 12z" class="mark-leaf"/>
+        </svg>
+        <span class="brand-name">DocQueue</span>
+      </a>
+
+      <nav class="nav-links" id="nav-links" aria-label="Main">
+        <a href="#home" data-page="home">Home</a>
+        <a href="#coming-up" data-page="coming-up">Coming up <span class="nav-count" data-count="upcoming" hidden>0</span></a>
+        <a href="#documents" data-page="documents">Documents <span class="nav-count" data-count="docs" hidden>0</span></a>
+        <a href="#how-it-works" data-page="how-it-works">How it works</a>
+      </nav>
+
+      <div class="nav-tools">
+        <div class="conn" id="conn" data-state="idle" title="Double-click to change the API URL">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="conn-text">Not connected</span>
+        </div>
+        <a class="avatar" id="profile-btn" href="#profile" aria-label="Your profile" title="Your profile" hidden><span id="avatar-initials">?</span></a>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Switch to dark mode">
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4.2"/>
+            <path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/>
+          </svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="nav-links">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section class="setup" id="setup" hidden>
+    <form id="setup-form">
+      <label for="api-input">API URL</label>
+      <p class="hint">Paste the <code>ApiUrl</code> output from <code>sam deploy</code>. It's saved in this browser only.</p>
+      <div class="row">
+        <input id="api-input" type="url" required placeholder="https://abc123.execute-api.ap-southeast-2.amazonaws.com">
+        <button type="submit" class="btn primary">Connect</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- ============================== sign-in (shown when signed out) -->
+  <section class="signin" id="signin" hidden>
+    <div class="signin-card">
+      <svg class="signin-mark" viewBox="0 0 40 40" aria-hidden="true">
+        <rect x="7" y="4" width="24" height="31" rx="4" class="mark-page"/>
+        <path d="M12 12h14M12 18h14M12 24h8" class="mark-lines"/>
+        <path d="M24 34c0-7 5-12 12-12-0.5 7-5 12-12 12z" class="mark-leaf"/>
+      </svg>
+      <p class="eyebrow">DocQueue</p>
+      <h1>Every notice, read for you.</h1>
+      <p class="lede">Sign in to see your documents, your deadlines and your reminders. Each account is private: nobody else sees what you upload.</p>
+      <div class="auth-tabs" role="tablist" aria-label="Sign in or create an account">
+        <button type="button" role="tab" class="auth-tab is-on" data-mode="signin" aria-selected="true">Sign in</button>
+        <button type="button" role="tab" class="auth-tab" data-mode="signup" aria-selected="false">Create account</button>
+      </div>
+
+      <form class="auth-form" data-form="signin" novalidate>
+        <label class="field"><span>Email</span><input name="email" type="email" autocomplete="username" required></label>
+        <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="btn primary big" type="submit">Sign in</button>
+        <button class="link-btn" type="button" data-go="forgot">Forgot password?</button>
+      </form>
+
+      <form class="auth-form" data-form="signup" novalidate hidden>
+        <label class="field"><span>Your name</span><input name="name" type="text" maxlength="60" autocomplete="name" required></label>
+        <label class="field"><span>Email</span><input name="email" type="email" autocomplete="username" required></label>
+        <label class="field"><span>Password</span><input name="password" type="password" autocomplete="new-password" minlength="8" required>
+          <small>At least 8 characters, with a lowercase letter and a number.</small></label>
+        <button class="btn primary big" type="submit">Create account</button>
+      </form>
+
+      <form class="auth-form" data-form="verify" novalidate hidden>
+        <p class="auth-note">We emailed a 6-digit code to <strong data-slot="email"></strong>. Enter it to finish creating your account.</p>
+        <label class="field"><span>Verification code</span><input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></label>
+        <button class="btn primary big" type="submit">Verify and sign in</button>
+        <div class="auth-links">
+          <button class="link-btn" type="button" data-action="resend">Send a new code</button>
+          <button class="link-btn" type="button" data-go="signin">Back to sign in</button>
+        </div>
+      </form>
+
+      <form class="auth-form" data-form="forgot" novalidate hidden>
+        <p class="auth-note">Enter your account email and we&rsquo;ll send you a code to choose a new password.</p>
+        <label class="field"><span>Email</span><input name="email" type="email" autocomplete="username" required></label>
+        <button class="btn primary big" type="submit">Send code</button>
+        <button class="link-btn" type="button" data-go="signin">Back to sign in</button>
+      </form>
+
+      <form class="auth-form" data-form="reset" novalidate hidden>
+        <p class="auth-note">We emailed a code to <strong data-slot="email"></strong>.</p>
+        <label class="field"><span>Code</span><input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></label>
+        <label class="field"><span>New password</span><input name="password" type="password" autocomplete="new-password" minlength="8" required>
+          <small>At least 8 characters, with a lowercase letter and a number.</small></label>
+        <button class="btn primary big" type="submit">Set new password</button>
+        <button class="link-btn" type="button" data-go="signin">Back to sign in</button>
+      </form>
+
+      <p class="error-line" id="signin-error" role="alert" hidden></p>
+      <p class="ok-line" id="signin-ok" role="status" hidden></p>
+      <p class="signin-fine">Accounts are handled by Amazon Cognito. Your password goes only to Cognito, never to DocQueue.</p>
+    </div>
+  </section>
+
+  <div id="main">
+
+  <!-- ==================================================================== HOME -->
+  <div class="page" data-page="home">
+    <section class="hero">
+      <div class="hero-inner">
+        <div class="hero-copy">
+          <p class="eyebrow">Cloud document pipeline &middot; AWS</p>
+          <h1>Photograph a notice.<br><em>Never miss a deadline.</em></h1>
+          <p class="lede">Upload a photo of any notice, circular or receipt. The cloud reads it, finds the dates that matter, and emails you a reminder.</p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#upload">Upload a document</a>
+            <a class="btn ghost" href="#how-it-works">How it works</a>
+          </div>
+        </div>
+        <a class="next-card" href="#coming-up" aria-label="Open the Coming up page">
+          <span class="next-label">Next up</span>
+          <span class="next-body" id="next-up"><span class="next-empty">Connecting…</span></span>
+          <span class="next-link">See all <span data-count="upcoming">0</span> upcoming &rarr;</span>
+        </a>
+      </div>
+    </section>
+
+    <section class="pipeline" aria-label="Pipeline status">
+      <div class="section-label"><span class="pulse" aria-hidden="true"></span>Live pipeline</div>
+      <ol>
+        <li data-stage="UPLOADING"><span class="stage-name">Queued</span><span class="stage-count" id="c-UPLOADING">0</span><span class="stage-svc">S3 → SQS</span></li>
+        <li data-stage="PROCESSING"><span class="stage-name">Processing</span><span class="stage-count" id="c-PROCESSING">0</span><span class="stage-svc">Lambda + Tesseract</span></li>
+        <li data-stage="RETRYING"><span class="stage-name">Retrying</span><span class="stage-count" id="c-RETRYING">0</span><span class="stage-svc">Visibility timeout</span></li>
+        <li data-stage="DONE"><span class="stage-name">Done</span><span class="stage-count" id="c-DONE">0</span><span class="stage-svc">DynamoDB → SNS</span></li>
+        <li data-stage="FAILED"><span class="stage-name">Dead letter</span><span class="stage-count" id="c-FAILED">0</span><span class="stage-svc">DLQ</span></li>
+      </ol>
+    </section>
+
+    <div class="home-grid">
+      <section class="panel upload-panel" id="upload" aria-labelledby="upload-title">
+        <h2 id="upload-title">Upload</h2>
+        <fieldset class="lang" aria-label="Document language">
+          <legend>Document language</legend>
+          <label><input type="radio" name="lang" value="eng" checked> English</label>
+          <label><input type="radio" name="lang" value="eng+hin"> English + <span lang="hi">हिन्दी</span></label>
+        </fieldset>
+        <label class="drop" id="drop">
+          <input type="file" id="file-input" accept="image/png,image/jpeg" multiple>
+          <svg class="drop-icon" viewBox="0 0 48 48" aria-hidden="true">
+            <path d="M14 34h-2a8 8 0 0 1-1-15.9A11 11 0 0 1 32.4 14 9 9 0 0 1 36 31.8"/>
+            <path d="M24 40V22M17 29l7-7 7 7"/>
+          </svg>
+          <span class="drop-title">Drop images here or <u>choose files</u></span>
+          <span class="drop-sub">PNG or JPEG, up to 10 MB each. Flat, well-lit photos of printed text work best.</span>
+        </label>
+        <ul class="outbox" id="outbox" aria-live="polite"></ul>
+      </section>
+
+      <div class="shortcuts">
+        <a class="shortcut" href="#coming-up">
+          <span class="shortcut-num" data-count="upcoming">0</span>
+          <span class="shortcut-title">Coming up</span>
+          <span class="shortcut-sub">Deadlines and events, soonest first, ready to add to your calendar.</span>
+          <span class="shortcut-go">Open &rarr;</span>
+        </a>
+        <a class="shortcut" href="#documents">
+          <span class="shortcut-num" data-count="docs">0</span>
+          <span class="shortcut-title">Documents</span>
+          <span class="shortcut-sub">Everything you've uploaded, with its text, confidence and search.</span>
+          <span class="shortcut-go">Open &rarr;</span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================================================================== COMING UP -->
+  <div class="page" data-page="coming-up" hidden>
+    <header class="page-head">
+      <div class="page-head-inner">
+        <p class="eyebrow">Your calendar</p>
+        <h1>Coming up</h1>
+        <p class="lede">Every deadline and event found in your documents, soonest first. Tap one for the details, to add it to your calendar, or to remove it.</p>
+      </div>
+    </header>
+
+    <div class="page-body">
+      <section class="panel deadlines-panel" id="coming-up-panel" aria-label="Upcoming deadlines and events">
+        <div class="toolbar">
+          <div class="filters" role="group" aria-label="Show">
+            <button type="button" class="filter is-on" data-filter="all">All <span data-count="upcoming">0</span></button>
+            <button type="button" class="filter" data-filter="deadline">Deadlines <span data-count="upcoming-deadline">0</span></button>
+            <button type="button" class="filter" data-filter="event">Events <span data-count="upcoming-event">0</span></button>
+          </div>
+          <div class="toolbar-right">
+            <span class="heat-legend" aria-hidden="true">later <i data-heat="0"></i><i data-heat="1"></i><i data-heat="2"></i><i data-heat="3"></i><i data-heat="4"></i> sooner</span>
+            <button class="btn ghost small" id="export-all" hidden>Download all (.ics)</button>
+          </div>
+        </div>
+        <ul class="deadlines" id="deadlines" data-filter="all"></ul>
+      </section>
+    </div>
+  </div>
+
+  <!-- ==================================================================== DOCUMENTS -->
+  <div class="page" data-page="documents" hidden>
+    <header class="page-head">
+      <div class="page-head-inner">
+        <p class="eyebrow">Your library</p>
+        <h1>Documents</h1>
+        <p class="lede">Everything you've uploaded. Search the text of every document, or open one to see what the cloud found in it.</p>
+      </div>
+    </header>
+
+    <div class="page-body">
+      <section class="panel docs-panel" aria-label="Documents">
+        <div class="docs-head">
+          <div class="search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+            <input id="search" type="search" placeholder="Search text in all documents" aria-label="Search documents">
+          </div>
+          <a class="btn ghost small" href="#upload">Upload more</a>
+        </div>
+        <p class="summary" id="summary">Connect to an API to see documents.</p>
+        <ul class="docs" id="docs"></ul>
+      </section>
+    </div>
+  </div>
+
+  <!-- ==================================================================== PROFILE -->
+  <div class="page" data-page="profile" hidden>
+    <header class="page-head">
+      <div class="page-head-inner">
+        <p class="eyebrow">Your account</p>
+        <h1>Profile</h1>
+        <p class="lede">Your details and how DocQueue reminds you. Only you can see your documents and deadlines.</p>
+      </div>
+    </header>
+
+    <div class="page-body profile-body">
+      <form class="panel profile-form" id="profile-form" novalidate>
+        <div class="profile-id">
+          <span class="avatar big" id="profile-avatar" aria-hidden="true">?</span>
+          <div>
+            <p class="profile-name" id="profile-display">Loading&hellip;</p>
+            <p class="profile-email" id="profile-email"></p>
+          </div>
+        </div>
+
+        <fieldset>
+          <legend>About you</legend>
+          <label class="field">
+            <span>Name</span>
+            <input id="pf-name" type="text" maxlength="60" autocomplete="name" required>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>Branch</span>
+              <select id="pf-branch">
+                <option value="">Not set</option>
+                <option value="COE">COE &middot; Computer Engineering</option>
+                <option value="CSE">CSE &middot; Computer Science</option>
+                <option value="ENC">ENC &middot; Electronics and Computer</option>
+                <option value="ECE">ECE &middot; Electronics and Communication</option>
+                <option value="EIC">EIC &middot; Electronics and Instrumentation</option>
+                <option value="EE">EE &middot; Electrical</option>
+                <option value="ME">ME &middot; Mechanical</option>
+                <option value="CIE">CIE &middot; Civil</option>
+                <option value="CHE">CHE &middot; Chemical</option>
+                <option value="BT">BT &middot; Biotechnology</option>
+                <option value="Other">Other</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Year</span>
+              <select id="pf-year">
+                <option value="">Not set</option>
+                <option value="1">1st year</option>
+                <option value="2">2nd year</option>
+                <option value="3">3rd year</option>
+                <option value="4">4th year</option>
+                <option value="5">5th year</option>
+              </select>
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Alerts</legend>
+          <label class="toggle">
+            <input id="pf-alerts" type="checkbox">
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span class="toggle-text">Email me when a notice with a deadline is read</span>
+          </label>
+          <label class="field">
+            <span>Reminder before each deadline</span>
+            <select id="pf-reminder">
+              <option value="0">No reminder</option>
+              <option value="1">1 day before</option>
+              <option value="2">2 days before</option>
+              <option value="3">3 days before</option>
+              <option value="7">1 week before</option>
+            </select>
+          </label>
+          <p class="alert-status" id="pf-status" data-state="off"></p>
+        </fieldset>
+
+        <div class="form-actions">
+          <button class="btn primary" type="submit" id="pf-save">Save changes</button>
+          <span class="form-msg" id="pf-msg" role="status"></span>
+        </div>
+      </form>
+
+      <aside class="panel account-panel">
+        <h2>Account</h2>
+        <p id="account-method">Signed in.</p>
+        <p class="account-note">Your documents, Coming up list and alerts belong to this account only.</p>
+        <button class="btn danger" type="button" id="sign-out">Sign out</button>
+      </aside>
+    </div>
+  </div>
+
+  <!-- ==================================================================== HOW IT WORKS -->
+  <div class="page" data-page="how-it-works" hidden>
+    <header class="page-head">
+      <div class="page-head-inner">
+        <p class="eyebrow">Under the hood</p>
+        <h1>How it works</h1>
+        <p class="lede">Every upload is a message passed between independent AWS services, so the page never waits for the slow OCR step and a failed worker never loses a document.</p>
+      </div>
+    </header>
+
+    <div class="page-body">
+      <ol class="steps">
+        <li>
+          <span class="step-no">1</span>
+          <h3>Store</h3>
+          <p class="svc">Amazon S3</p>
+          <p>The browser uploads straight to a private bucket using a short-lived pre-signed URL.</p>
+        </li>
+        <li>
+          <span class="step-no">2</span>
+          <h3>Queue</h3>
+          <p class="svc">Amazon SQS</p>
+          <p>S3 announces the new file. The job waits in a queue; failed jobs retry, then move to a dead letter queue.</p>
+        </li>
+        <li>
+          <span class="step-no">3</span>
+          <h3>Read</h3>
+          <p class="svc">AWS Lambda &middot; Docker</p>
+          <p>A container running Tesseract reads the image in English or Hindi and scores its confidence.</p>
+        </li>
+        <li>
+          <span class="step-no">4</span>
+          <h3>Understand</h3>
+          <p class="svc">Amazon DynamoDB</p>
+          <p>The text is classified and its dates, times, rooms and amounts are saved for search.</p>
+        </li>
+        <li>
+          <span class="step-no">5</span>
+          <h3>Remind</h3>
+          <p class="svc">Amazon SNS</p>
+          <p>One event fans out: an indexer builds the deadline list, and an email alert goes to you.</p>
+        </li>
+      </ol>
+
+      <div class="facts-strip">
+        <div><strong>360 s</strong><span>queue visibility timeout, so a running job is never handed to two workers</span></div>
+        <div><strong>3 tries</strong><span>before a failing job moves to the dead letter queue</span></div>
+        <div><strong>5 workers</strong><span>at most in parallel; the queue absorbs bursts</span></div>
+        <div><strong>5 min</strong><span>lifetime of each pre-signed upload link</span></div>
+      </div>
+
+      <ul class="extras">
+        <li><strong>Sign-in</strong> <span class="svc">Amazon Cognito</span> Create an account with your name, email and password; API Gateway checks every request&rsquo;s token, so each user only reaches their own data.</li>
+        <li><strong>HTTPS</strong> <span class="svc">Amazon CloudFront</span> A CDN in front of the website bucket serves the site securely from edge locations.</li>
+        <li><strong>Reminders</strong> <span class="svc">Amazon EventBridge</span> A daily 8:00 AM schedule emails each user about deadlines they asked to be reminded of.</li>
+      </ul>
+    </div>
+  </div>
+
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <p><strong>DocQueue</strong> &middot; UCS531 Cloud Computing, Thapar Institute of Engineering and Technology</p>
+      <p>Saksham Boran &middot; Anand Deep Singh &middot; Diya Bishnoi</p>
+    </div>
+  </footer>
+
+  <!-- ============================== document viewer -->
+  <dialog id="viewer" aria-labelledby="viewer-title">
+    <div class="viewer-head">
+      <div>
+        <h3 id="viewer-title">Document</h3>
+        <p class="mono" id="viewer-id"></p>
+      </div>
+      <button class="btn ghost small" id="viewer-close" aria-label="Close">Close</button>
+    </div>
+    <p class="warn-line" id="viewer-warn" hidden></p>
+    <p class="error-line" id="viewer-error" hidden></p>
+    <dl class="facts" id="viewer-facts"></dl>
+    <div class="found" id="viewer-found"></div>
+    <div class="text-head">
+      <span>Extracted text</span>
+      <button class="btn ghost small" id="copy-text">Copy text</button>
+    </div>
+    <pre class="extracted" id="viewer-text"></pre>
+  </dialog>
+
+  <!-- ============================== event details -->
+  <dialog id="event-viewer" class="event-viewer" aria-labelledby="event-name">
+    <div class="ev-head">
+      <div class="ev-head-text">
+        <span class="kind" id="event-kind">event</span>
+        <h3 id="event-name">Event</h3>
+        <p class="ev-when"><span id="event-when"></span> <span class="ev-rel" id="event-rel"></span></p>
+      </div>
+      <button class="btn ghost small" id="event-close" aria-label="Close">Close</button>
+    </div>
+    <div class="ev-body">
+      <section>
+        <h4>From the notice</h4>
+        <blockquote class="ev-quote" id="event-quote"></blockquote>
+      </section>
+      <section>
+        <h4>Source document</h4>
+        <button type="button" class="open-doc" id="event-source">Open document</button>
+      </section>
+      <section>
+        <h4>Add to your calendar</h4>
+        <div class="ev-actions">
+          <a class="btn primary small" id="event-google" target="_blank" rel="noopener">Google Calendar</a>
+          <a class="btn small" id="event-outlook" target="_blank" rel="noopener">Outlook</a>
+          <button type="button" class="btn ghost small" id="event-ics">Other (.ics file)</button>
+        </div>
+        <p class="ev-note">Google and Outlook open their own &ldquo;new event&rdquo; page, already filled in. Just press Save there.</p>
+      </section>
+      <section class="ev-remove" id="event-remove-area">
+        <button type="button" class="btn danger small" id="event-remove">Remove from Coming up</button>
+        <div class="ev-confirm" id="event-confirm" hidden>
+          <span>Remove this from the list? The document itself stays.</span>
+          <button type="button" class="btn danger small" id="event-confirm-yes">Yes, remove</button>
+          <button type="button" class="btn ghost small" id="event-confirm-no">Cancel</button>
+        </div>
+        <p class="error-line" id="event-msg" hidden></p>
+      </section>
+    </div>
+  </dialog>
+
+  <script src="ui.js"></script>
+  <script src="auth.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

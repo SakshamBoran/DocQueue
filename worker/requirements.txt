@@ -1,0 +1,4 @@
+awslambdaric==4.2.3
+boto3>=1.35
+pytesseract==0.3.13
+pillow>=11,<14
